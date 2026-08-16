@@ -838,11 +838,20 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             defer arena.deinit();
             const arena_alloc = arena.allocator();
 
+            // The custom shader target language is usually a comptime
+            // constant of the API, but some APIs (OpenGL) only know the
+            // exact dialect once a context exists, so they can provide
+            // it at runtime instead.
+            const custom_shader_target: shadertoy.Target = if (comptime @hasDecl(
+                GraphicsAPI,
+                "customShaderTarget",
+            )) self.api.customShaderTarget() else GraphicsAPI.custom_shader_target;
+
             // Load our custom shaders
             const custom_shaders: []const [:0]const u8 = shadertoy.loadFromFiles(
                 arena_alloc,
                 self.config.custom_shaders,
-                GraphicsAPI.custom_shader_target,
+                custom_shader_target,
             ) catch |err| err: {
                 log.warn("error loading custom shaders err={}", .{err});
                 break :err &.{};

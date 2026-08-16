@@ -24,6 +24,18 @@ pub const Texture = @import("opengl/Texture.zig");
 pub const shaders = @import("opengl/shaders.zig");
 
 pub const custom_shader_target: shadertoy.Target = .glsl;
+
+/// Returns the actual custom shader target language for the current
+/// context, which is only known at runtime: GLSL ES for OpenGL ES
+/// contexts, desktop GLSL otherwise. Takes precedence over the
+/// comptime `custom_shader_target` (see generic.zig).
+pub fn customShaderTarget(self: *const OpenGL) shadertoy.Target {
+    _ = self;
+    return switch (gl.glad.api) {
+        .gl => .glsl,
+        .gles => .glsl_es,
+    };
+}
 // The fragCoord for OpenGL shaders is +Y = up.
 pub const custom_shader_y_is_down = false;
 

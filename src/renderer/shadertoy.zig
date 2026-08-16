@@ -40,7 +40,7 @@ pub const Uniforms = extern struct {
 };
 
 /// The target to load shaders for.
-pub const Target = enum { glsl, msl };
+pub const Target = enum { glsl, glsl_es, msl };
 
 /// Load a set of shaders from files and convert them to the target
 /// format. The shader order is preserved.
@@ -129,11 +129,12 @@ pub fn loadFromFile(
         break :spirv list.items;
     };
 
-    // Convert to MSL
+    // Convert to the target language
     return switch (target) {
         // Important: using the alloc_gpa here on purpose because this
         // is the final result that will be returned to the caller.
-        .glsl => try glslFromSpv(alloc_gpa, spirv),
+        .glsl => try glslFromSpv(alloc_gpa, spirv, .glsl),
+        .glsl_es => try glslFromSpv(alloc_gpa, spirv, .glsl_es),
         .msl => try mslFromSpv(alloc_gpa, spirv),
     };
 }
@@ -255,22 +256,65 @@ pub fn mslFromSpv(alloc: Allocator, spv: []const u8) ![:0]const u8 {
     }).setOptions);
 }
 
-/// Convert SPIR-V binary to GLSL.
-pub fn glslFromSpv(alloc: Allocator, spv: []const u8) ![:0]const u8 {
-    const GLSL_VERSION = 430;
+/// The GLSL dialect to emit when cross-compiling SPIR-V to GLSL.
+pub const GlslDialect = enum { glsl, glsl_es };
 
+/// Convert SPIR-V binary to GLSL.
+pub fn glslFromSpv(
+    alloc: Allocator,
+    spv: []const u8,
+    dialect: GlslDialect,
+) ![:0]const u8 {
     const c = spvcross.c;
-    return try spvCross(alloc, c.SPVC_BACKEND_GLSL, spv, (struct {
-        fn setOptions(options: c.spvc_compiler_options) error{SpvcFailed}!void {
-            if (c.spvc_compiler_options_set_uint(
-                options,
-                c.SPVC_COMPILER_OPTION_GLSL_VERSION,
-                GLSL_VERSION,
-            ) != c.SPVC_SUCCESS) {
-                return error.SpvcFailed;
+    return switch (dialect) {
+        .glsl => try spvCross(alloc, c.SPVC_BACKEND_GLSL, spv, (struct {
+            fn setOptions(options: c.spvc_compiler_options) error{SpvcFailed}!void {
+                if (c.spvc_compiler_options_set_uint(
+                    options,
+                    c.SPVC_COMPILER_OPTION_GLSL_VERSION,
+                    430,
+                ) != c.SPVC_SUCCESS) {
+                    return error.SpvcFailed;
+                }
             }
-        }
-    }).setOptions);
+        }).setOptions),
+
+        // GLSL ES 3.10, for OpenGL ES 3.1 contexts. Default float
+        // precision is forced to highp to match the desktop output
+        // as closely as possible.
+        .glsl_es => try spvCross(alloc, c.SPVC_BACKEND_GLSL, spv, (struct {
+            fn setOptions(options: c.spvc_compiler_options) error{SpvcFailed}!void {
+                if (c.spvc_compiler_options_set_uint(
+                    options,
+                    c.SPVC_COMPILER_OPTION_GLSL_VERSION,
+                    310,
+                ) != c.SPVC_SUCCESS) {
+                    return error.SpvcFailed;
+                }
+                if (c.spvc_compiler_options_set_bool(
+                    options,
+                    c.SPVC_COMPILER_OPTION_GLSL_ES,
+                    c.SPVC_TRUE,
+                ) != c.SPVC_SUCCESS) {
+                    return error.SpvcFailed;
+                }
+                if (c.spvc_compiler_options_set_bool(
+                    options,
+                    c.SPVC_COMPILER_OPTION_GLSL_ES_DEFAULT_FLOAT_PRECISION_HIGHP,
+                    c.SPVC_TRUE,
+                ) != c.SPVC_SUCCESS) {
+                    return error.SpvcFailed;
+                }
+                if (c.spvc_compiler_options_set_bool(
+                    options,
+                    c.SPVC_COMPILER_OPTION_GLSL_ES_DEFAULT_INT_PRECISION_HIGHP,
+                    c.SPVC_TRUE,
+                ) != c.SPVC_SUCCESS) {
+                    return error.SpvcFailed;
+                }
+            }
+        }).setOptions),
+    };
 }
 
 fn spvCross(
@@ -416,8 +460,11 @@ test "shadertoy to glsl" {
     defer spvlist.deinit(alloc);
     try spvlist.appendSlice(alloc, buf.written());
 
-    const glsl = try glslFromSpv(alloc, spvlist.items);
+    const glsl = try glslFromSpv(alloc, spvlist.items, .glsl);
     defer alloc.free(glsl);
+
+    const glsl_es = try glslFromSpv(alloc, spvlist.items, .glsl_es);
+    defer alloc.free(glsl_es);
 
     // log.warn("glsl={s}", .{glsl});
 }
