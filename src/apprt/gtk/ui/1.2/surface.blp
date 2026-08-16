@@ -31,7 +31,12 @@ Overlay terminal_page {
       focus-on-click: true;
       has-stencil-buffer: false;
       has-depth-buffer: false;
-      allowed-apis: gl;
+      // The renderer supports desktop OpenGL (4.3+) and OpenGL ES (3.1+).
+      // Which one is actually used is decided process-wide before GTK
+      // initializes GL (GDK_DISABLE=gles-api or gl-api, see application.zig);
+      // restricting this widget to gl-only would override that and break
+      // the GLES fallback with "No GL API allowed".
+      allowed-apis: gl | gles;
     }
 
     PopoverMenu context_menu {

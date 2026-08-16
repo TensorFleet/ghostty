@@ -25,6 +25,7 @@ const CoreSurface = @import("../../../Surface.zig");
 const lib = @import("../../../lib/main.zig");
 
 const ext = @import("../ext.zig");
+const egl_probe = @import("../egl_probe.zig");
 const key = @import("../key.zig");
 const adw_version = @import("../adw_version.zig");
 const gtk_version = @import("../gtk_version.zig");
@@ -2814,10 +2815,45 @@ const Action = struct {
 fn setGtkEnv(config: *const CoreConfig) error{NoSpaceLeft}!void {
     assert(gtk.isInitialized() == 0);
 
+    // Determine which GL API the renderer should use. Ghostty prefers
+    // desktop OpenGL (>= 4.3), but some GPUs can't provide that while
+    // fully supporting OpenGL ES 3.1, which the renderer can also use
+    // (e.g. Raspberry Pi 4/5, where Mesa's v3d driver tops out at
+    // desktop GL 3.3). GDK's choice of context API is display-wide and
+    // must be made before GTK initializes GL, so we probe with EGL here
+    // and only allow GLES when desktop GL 4.3 is impossible; on systems
+    // with desktop GL 4.3 (and on systems where the probe can't run at
+    // all) behavior is unchanged.
+    //
+    // GHOSTTY_OPENGL_API=gl|gles skips the probe, as an escape hatch
+    // for testing and for systems where the probe misdetects.
+    const gl_api: enum { gl, gles } = api: {
+        if (std.posix.getenv("GHOSTTY_OPENGL_API")) |v| {
+            if (std.mem.eql(u8, v, "gl")) {
+                log.info("GHOSTTY_OPENGL_API=gl, forcing desktop OpenGL", .{});
+                break :api .gl;
+            }
+            if (std.mem.eql(u8, v, "gles")) {
+                log.info("GHOSTTY_OPENGL_API=gles, forcing OpenGL ES", .{});
+                break :api .gles;
+            }
+            log.warn(
+                "invalid GHOSTTY_OPENGL_API value, expected gl or gles, ignoring: {s}",
+                .{v},
+            );
+        }
+
+        break :api switch (egl_probe.probe()) {
+            // Probe failures keep the previous behavior: desktop GL.
+            .gl, .unknown => .gl,
+            .gles => .gles,
+        };
+    };
+
     var gdk_debug: struct {
         /// output OpenGL debug information
         opengl: bool = false,
-        /// disable GLES, Ghostty can't use GLES
+        /// disable GLES when we're using desktop OpenGL
         @"gl-disable-gles": bool = false,
         // GTK's new renderer can cause blurry font when using fractional scaling.
         @"gl-no-fractional": bool = false,
@@ -2833,6 +2869,7 @@ fn setGtkEnv(config: *const CoreConfig) error{NoSpaceLeft}!void {
 
     var gdk_disable: struct {
         @"gles-api": bool = false,
+        @"gl-api": bool = false,
         /// current gtk implementation for color management is not good enough.
         /// see: https://bugs.kde.org/show_bug.cgi?id=495647
         /// gtk issue: https://gitlab.gnome.org/GNOME/gtk/-/issues/6864
@@ -2851,7 +2888,14 @@ fn setGtkEnv(config: *const CoreConfig) error{NoSpaceLeft}!void {
         if (gtk_version.runtimeAtLeast(4, 16, 0)) {
             // From gtk 4.16, GDK_DEBUG is split into GDK_DEBUG and GDK_DISABLE.
             // For the remainder of "why" see the 4.14 comment below.
-            gdk_disable.@"gles-api" = true;
+            switch (gl_api) {
+                // Desktop OpenGL: disable the GLES API entirely so GDK
+                // never hands us a GLES context.
+                .gl => gdk_disable.@"gles-api" = true,
+                // OpenGL ES: disable desktop GL so GDK reliably creates
+                // GLES contexts regardless of its own preference order.
+                .gles => gdk_disable.@"gl-api" = true,
+            }
             gdk_disable.vulkan = true;
             break :environment;
         }
@@ -2862,7 +2906,12 @@ fn setGtkEnv(config: *const CoreConfig) error{NoSpaceLeft}!void {
             // to reassess...
             //
             // Upstream issue: https://gitlab.gnome.org/GNOME/gtk/-/issues/6589
-            gdk_debug.@"gl-disable-gles" = true;
+            switch (gl_api) {
+                .gl => gdk_debug.@"gl-disable-gles" = true,
+                // GTK 4.14/4.15 prefer GLES by default on EGL, so not
+                // disabling GLES is sufficient to get a GLES context.
+                .gles => {},
+            }
             gdk_debug.@"vulkan-disable" = true;
 
             if (gtk_version.runtimeUntil(4, 17, 5)) {
