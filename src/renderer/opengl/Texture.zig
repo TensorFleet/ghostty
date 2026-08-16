@@ -45,6 +45,26 @@ pub fn init(
     height: usize,
     data: ?[]const u8,
 ) Error!Self {
+    // OpenGL ES compatibility adjustments. These change how the bytes are
+    // interpreted, not the bytes themselves, so callers can stay oblivious:
+    //
+    // - ES has no GL_BGRA pixel format (EXT_texture_format_BGRA8888 exists
+    //   but can't be combined with sized sRGB internal formats), so BGRA
+    //   data is uploaded as RGBA and the R/B channels are swapped at
+    //   sampling time with a texture swizzle (core since ES 3.0). The
+    //   swizzle applies after sRGB decode, which is channel-symmetric, so
+    //   colors are still correct for sRGB internal formats.
+    //
+    // - ES requires sized internal formats for single-channel textures
+    //   (unsized GL_RED is not a valid ES internalformat), so use GL_R8.
+    const es = gl.glad.api == .gles;
+    const bgra_swizzle = es and opts.format == .bgra;
+    const format: gl.Texture.Format = if (bgra_swizzle) .rgba else opts.format;
+    const internal_format: gl.Texture.InternalFormat = if (es and opts.internal_format == .red)
+        .r8
+    else
+        opts.internal_format;
+
     const tex = gl.Texture.create() catch return error.OpenGLFailed;
     errdefer tex.destroy();
     {
@@ -54,12 +74,16 @@ pub fn init(
         texbind.parameter(.WrapT, @intFromEnum(opts.wrap_t)) catch return error.OpenGLFailed;
         texbind.parameter(.MinFilter, @intFromEnum(opts.min_filter)) catch return error.OpenGLFailed;
         texbind.parameter(.MagFilter, @intFromEnum(opts.mag_filter)) catch return error.OpenGLFailed;
+        if (bgra_swizzle) {
+            texbind.parameter(.SwizzleR, @as(gl.c.GLint, gl.c.GL_BLUE)) catch return error.OpenGLFailed;
+            texbind.parameter(.SwizzleB, @as(gl.c.GLint, gl.c.GL_RED)) catch return error.OpenGLFailed;
+        }
         texbind.image2D(
             0,
-            opts.internal_format,
+            internal_format,
             @intCast(width),
             @intCast(height),
-            opts.format,
+            format,
             .UnsignedByte,
             if (data) |d| @ptrCast(d.ptr) else null,
         ) catch return error.OpenGLFailed;
@@ -69,7 +93,9 @@ pub fn init(
         .texture = tex,
         .width = width,
         .height = height,
-        .format = opts.format,
+        // Store the effective upload format so replaceRegion
+        // matches how the storage was allocated.
+        .format = format,
         .target = opts.target,
     };
 }

@@ -33,9 +33,17 @@ pub const swap_chain_count = 1;
 
 const log = std.log.scoped(.opengl);
 
-/// We require at least OpenGL 4.3
+/// We require at least OpenGL 4.3 on desktop OpenGL contexts...
 pub const MIN_VERSION_MAJOR = 4;
 pub const MIN_VERSION_MINOR = 3;
+
+/// ...or at least OpenGL ES 3.1 on OpenGL ES contexts, which has
+/// everything the renderer needs (SSBOs, separate vertex attribute
+/// binding state, instancing, sampler objects). This is the natively
+/// supported API level of e.g. Mesa's v3d driver (Raspberry Pi 4/5),
+/// whose desktop GL support tops out at 3.3.
+pub const MIN_ES_VERSION_MAJOR = 3;
+pub const MIN_ES_VERSION_MINOR = 1;
 
 alloc: std.mem.Allocator,
 
@@ -44,6 +52,19 @@ blending: configpkg.Config.AlphaBlending,
 
 /// The most recently presented target, in case we need to present it again.
 last_target: ?Target = null,
+
+/// Lazily-created state used to present a target on OpenGL ES, where
+/// presentation is a draw rather than a framebuffer blit (see `present`).
+/// Not destroyed in deinit: like all other GL objects here, it dies with
+/// the GL context.
+present_state: ?PresentState = null,
+
+const PresentState = struct {
+    program: gl.Program,
+    vao: gl.VertexArray,
+    /// Whether `program` re-encodes sRGB (compiled for sRGB targets).
+    srgb: bool,
+};
 
 /// NOTE: This is an error{}!OpenGL instead of just OpenGL for parity with
 ///       Metal, since it needs to be fallible so does this, even though it
@@ -135,27 +156,62 @@ fn prepareContext(getProcAddress: anytype) !void {
     const major = gl.glad.versionMajor(@intCast(version));
     const minor = gl.glad.versionMinor(@intCast(version));
     errdefer gl.glad.unload();
-    log.info("loaded OpenGL {}.{}", .{ major, minor });
+    log.info("loaded {s} {}.{}", .{
+        switch (gl.glad.api) {
+            .gl => "OpenGL",
+            .gles => "OpenGL ES",
+        },
+        major,
+        minor,
+    });
 
     // Need to check version before trying to enable it
-    if (major < MIN_VERSION_MAJOR or
-        (major == MIN_VERSION_MAJOR and minor < MIN_VERSION_MINOR))
-    {
-        log.warn(
-            "OpenGL version is too old. Ghostty requires OpenGL {d}.{d}",
-            .{ MIN_VERSION_MAJOR, MIN_VERSION_MINOR },
-        );
-        return error.OpenGLOutdated;
+    switch (gl.glad.api) {
+        .gl => if (major < MIN_VERSION_MAJOR or
+            (major == MIN_VERSION_MAJOR and minor < MIN_VERSION_MINOR))
+        {
+            log.warn(
+                "OpenGL version is too old. Ghostty requires OpenGL {d}.{d}",
+                .{ MIN_VERSION_MAJOR, MIN_VERSION_MINOR },
+            );
+            return error.OpenGLOutdated;
+        },
+
+        .gles => if (major < MIN_ES_VERSION_MAJOR or
+            (major == MIN_ES_VERSION_MAJOR and minor < MIN_ES_VERSION_MINOR))
+        {
+            log.warn(
+                "OpenGL ES version is too old. Ghostty requires OpenGL ES {d}.{d}",
+                .{ MIN_ES_VERSION_MAJOR, MIN_ES_VERSION_MINOR },
+            );
+            return error.OpenGLOutdated;
+        },
     }
 
-    // Enable debug output for the context.
-    try gl.enable(gl.c.GL_DEBUG_OUTPUT);
+    switch (gl.glad.api) {
+        .gl => {
+            // Enable debug output for the context.
+            try gl.enable(gl.c.GL_DEBUG_OUTPUT);
 
-    // Register our debug message callback with the OpenGL context.
-    gl.glad.context.DebugMessageCallback.?(glDebugMessageCallback, null);
+            // Register our debug message callback with the OpenGL context.
+            gl.glad.context.DebugMessageCallback.?(glDebugMessageCallback, null);
 
-    // Enable SRGB framebuffer for linear blending support.
-    try gl.enable(gl.c.GL_FRAMEBUFFER_SRGB);
+            // Enable SRGB framebuffer for linear blending support.
+            try gl.enable(gl.c.GL_FRAMEBUFFER_SRGB);
+        },
+
+        .gles => {
+            // Debug output requires OpenGL ES 3.2 or KHR_debug, whose ES
+            // entry points carry a KHR suffix that glad didn't load, so we
+            // skip it; it only affects diagnostics.
+            //
+            // GL_FRAMEBUFFER_SRGB doesn't exist in ES: writes to sRGB
+            // attachments are always encoded, based purely on the
+            // attachment format, which is the behavior we want for our
+            // own render targets. Presentation compensates by drawing
+            // instead of blitting (see `present`).
+        },
+    }
 }
 
 /// This is called early right after surface creation.
@@ -297,8 +353,18 @@ pub fn initTarget(self: *const OpenGL, width: usize, height: usize) !Target {
 
 /// Present the provided target.
 pub fn present(self: *OpenGL, target: Target) !void {
-    // In order to present a target we blit it to the default framebuffer.
+    switch (gl.glad.api) {
+        .gl => try presentBlit(target),
+        .gles => try self.presentDraw(target),
+    }
 
+    // Keep track of this target in case we need to repeat it.
+    self.last_target = target;
+}
+
+/// Present a target by blitting it to the default framebuffer
+/// (desktop OpenGL).
+fn presentBlit(target: Target) !void {
     // We disable GL_FRAMEBUFFER_SRGB while doing this blit, otherwise the
     // values may be linearized as they're copied, but even though the draw
     // framebuffer has a linear internal format, the values in it should be
@@ -325,10 +391,115 @@ pub fn present(self: *OpenGL, target: Target) !void {
         gl.c.GL_COLOR_BUFFER_BIT,
         gl.c.GL_NEAREST,
     );
-
-    // Keep track of this target in case we need to repeat it.
-    self.last_target = target;
 }
+
+/// Present a target by drawing a fullscreen triangle that samples its
+/// texture backing (OpenGL ES).
+///
+/// ES has no GL_FRAMEBUFFER_SRGB toggle, so the raw-copy blit that the
+/// desktop path relies on is impossible for sRGB targets: the blit would
+/// decode sRGB values to linear as it writes into the (non-sRGB) default
+/// framebuffer. Instead we sample the target texture (which decodes sRGB
+/// to linear for sRGB formats) and re-encode manually in the fragment
+/// shader, preserving the target's bytes just like the desktop blit does.
+fn presentDraw(self: *OpenGL, target: Target) !void {
+    // ES targets are always texture-backed (see Target.init).
+    const texture = switch (target.backing) {
+        .texture => |tex| tex,
+        .renderbuffer => return error.InvalidOperation,
+    };
+
+    // Get (or lazily create) the present pipeline. The fragment shader
+    // depends on whether the target has an sRGB format, which can change
+    // when the blending config changes, so rebuild on mismatch.
+    const state: PresentState = state: {
+        if (self.present_state) |state| {
+            if (state.srgb == target.srgb) break :state state;
+            state.program.destroy();
+            state.vao.destroy();
+            self.present_state = null;
+        }
+
+        const program = try gl.Program.createVF(
+            present_vertex_source,
+            if (target.srgb)
+                present_fragment_source_srgb
+            else
+                present_fragment_source,
+        );
+        errdefer program.destroy();
+
+        const vao = try gl.VertexArray.create();
+
+        const state: PresentState = .{
+            .program = program,
+            .vao = vao,
+            .srgb = target.srgb,
+        };
+        self.present_state = state;
+        break :state state;
+    };
+
+    const pbind = try state.program.use();
+    defer pbind.unbind();
+
+    const vaobind = try state.vao.bind();
+    defer vaobind.unbind();
+
+    try gl.Texture.active(0);
+    const texbind = try texture.bind(.@"2D");
+    defer texbind.unbind();
+
+    try gl.disable(gl.c.GL_BLEND);
+
+    // Draw to the currently bound draw framebuffer (the GTK-provided
+    // one at this point), exactly where the desktop path blits to.
+    try gl.drawArrays(gl.c.GL_TRIANGLES, 0, 3);
+}
+
+/// Fullscreen single-triangle vertex shader for ES presentation;
+/// mirrors full_screen.v.glsl.
+const present_vertex_source: [:0]const u8 =
+    \\#version 310 es
+    \\void main() {
+    \\    vec4 position;
+    \\    position.x = (gl_VertexID == 2) ? 3.0 : -1.0;
+    \\    position.y = (gl_VertexID == 0) ? -3.0 : 1.0;
+    \\    position.z = 1.0;
+    \\    position.w = 1.0;
+    \\    gl_Position = position;
+    \\}
+;
+
+/// Identity copy of the target texture (non-sRGB targets).
+const present_fragment_source: [:0]const u8 =
+    \\#version 310 es
+    \\precision highp float;
+    \\precision highp sampler2D;
+    \\layout(binding = 0) uniform sampler2D source;
+    \\layout(location = 0) out vec4 out_FragColor;
+    \\void main() {
+    \\    out_FragColor = texelFetch(source, ivec2(gl_FragCoord.xy), 0);
+    \\}
+;
+
+/// Copy of the target texture for sRGB targets: sampling decoded the
+/// values to linear, and the destination framebuffer is not sRGB, so
+/// re-encode to preserve the stored bytes (alpha is never encoded).
+const present_fragment_source_srgb: [:0]const u8 =
+    \\#version 310 es
+    \\precision highp float;
+    \\precision highp sampler2D;
+    \\layout(binding = 0) uniform sampler2D source;
+    \\layout(location = 0) out vec4 out_FragColor;
+    \\void main() {
+    \\    vec4 color = texelFetch(source, ivec2(gl_FragCoord.xy), 0);
+    \\    bvec3 cutoff = lessThanEqual(color.rgb, vec3(0.0031308));
+    \\    vec3 higher = pow(color.rgb, vec3(1.0 / 2.4)) * vec3(1.055) - vec3(0.055);
+    \\    vec3 lower = color.rgb * vec3(12.92);
+    \\    out_FragColor = vec4(mix(higher, lower, cutoff), color.a);
+    \\}
+;
 
 /// Present the last presented target again.
 pub fn presentLastTarget(self: *OpenGL) !void {
