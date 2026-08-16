@@ -435,7 +435,11 @@ pub fn initAtlasTexture(
         .{
             .format = format,
             .internal_format = internal_format,
-            .target = .Rectangle,
+            // A regular 2D texture, not GL_TEXTURE_RECTANGLE: the shaders
+            // sample the atlas with texelFetch at integer pixel coordinates,
+            // which behaves identically, and rectangle textures don't exist
+            // in OpenGL ES.
+            .target = .@"2D",
             .min_filter = .nearest,
             .mag_filter = .nearest,
             .wrap_s = .clamp_to_edge,

@@ -35,8 +35,9 @@ void main() {
     tex_coord = source_rect.xy;
     tex_coord += source_rect.zw * corner;
 
-    // Normalize the coordinates.
-    tex_coord /= textureSize(image, 0);
+    // Normalize the coordinates. The explicit vec2 conversion matters:
+    // GLSL ES has no implicit int-to-float vector conversion.
+    tex_coord /= vec2(textureSize(image, 0));
 
     // The position of our image starts at the top-left of the grid cell and
     // adds the source rect width/height components.

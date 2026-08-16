@@ -2,10 +2,54 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const assert = @import("../../quirks.zig").inlineAssert;
 const math = @import("../../math.zig");
+const gl = @import("opengl");
 
 const Pipeline = @import("Pipeline.zig");
 
 const log = std.log.scoped(.opengl);
+
+/// Shader sources deliberately contain no `#version` directive; instead we
+/// produce, at comptime, one variant per GLSL dialect we can encounter at
+/// runtime and prepend the appropriate prelude here. Which variant gets
+/// compiled is decided at runtime based on the API of the current context
+/// (desktop OpenGL or OpenGL ES), since with GTK we don't know which kind
+/// of context we'll get until it's realized.
+pub const ShaderSource = struct {
+    /// Desktop OpenGL (GLSL 430 core) variant.
+    gl: [:0]const u8,
+    /// OpenGL ES (GLSL ES 3.10) variant.
+    gles: [:0]const u8,
+
+    /// The prelude for desktop OpenGL contexts.
+    const gl_prelude = "#version 430 core\n#line 1\n";
+
+    /// The prelude for OpenGL ES contexts. ES requires explicit default
+    /// precision for fragment-stage floats; we declare highp across the
+    /// board (V3D and every other GLES 3.1 GPU supports highp in all
+    /// stages) so results match the desktop renderer as closely as
+    /// possible. The extra declarations are harmless in vertex stages.
+    const gles_prelude =
+        "#version 310 es\n" ++
+        "precision highp float;\n" ++
+        "precision highp int;\n" ++
+        "precision highp sampler2D;\n" ++
+        "#line 1\n";
+
+    fn wrap(comptime src: [:0]const u8) ShaderSource {
+        return .{
+            .gl = gl_prelude ++ src,
+            .gles = gles_prelude ++ src,
+        };
+    }
+
+    /// Returns the variant for the current context's API.
+    pub fn forCurrentContext(self: ShaderSource) [:0]const u8 {
+        return switch (gl.glad.api) {
+            .gl => self.gl,
+            .gles => self.gles,
+        };
+    }
+};
 
 const pipeline_descs: []const struct { [:0]const u8, PipelineDescription } =
     &.{
@@ -46,15 +90,15 @@ const pipeline_descs: []const struct { [:0]const u8, PipelineDescription } =
 /// we can define them ahead-of-time in an ergonomic way.
 const PipelineDescription = struct {
     vertex_attributes: ?type = null,
-    vertex_fn: [:0]const u8,
-    fragment_fn: [:0]const u8,
+    vertex_fn: ShaderSource,
+    fragment_fn: ShaderSource,
     step_fn: Pipeline.Options.StepFunction = .per_vertex,
     blending_enabled: bool = true,
 
     fn initPipeline(self: PipelineDescription) !Pipeline {
         return try .init(self.vertex_attributes, .{
-            .vertex_fn = self.vertex_fn,
-            .fragment_fn = self.fragment_fn,
+            .vertex_fn = self.vertex_fn.forCurrentContext(),
+            .fragment_fn = self.fragment_fn.forCurrentContext(),
             .step_fn = self.step_fn,
             .blending_enabled = self.blending_enabled,
         });
@@ -331,21 +375,29 @@ fn initPostPipelines(
 }
 
 /// Initialize a single custom shader pipeline from shader source.
+///
+/// The fragment source arrives fully formed (including a `#version`
+/// directive matching the current context's dialect) from the shadertoy
+/// SPIR-V cross-compilation pipeline, so only our own vertex shader
+/// needs dialect selection here.
 fn initPostPipeline(data: [:0]const u8) !Pipeline {
     return try Pipeline.init(null, .{
-        .vertex_fn = loadShaderCode("../shaders/glsl/full_screen.v.glsl"),
+        .vertex_fn = loadShaderCode("../shaders/glsl/full_screen.v.glsl").forCurrentContext(),
         .fragment_fn = data,
     });
 }
 
-/// Load shader code from the target path, processing `#include` directives.
+/// Load shader code from the target path, processing `#include` directives
+/// and wrapping the dialect-neutral source with a per-dialect prelude.
 ///
 /// Comptime only for now, this code is really sloppy and makes a bunch of
 /// assumptions about things being well formed and file names not containing
 /// quote marks. If we ever want to process `#include`s for custom shaders
 /// then we need to write something better than this for it.
-fn loadShaderCode(comptime path: []const u8) [:0]const u8 {
-    return comptime processIncludes(@embedFile(path), std.fs.path.dirname(path).?);
+fn loadShaderCode(comptime path: []const u8) ShaderSource {
+    return comptime ShaderSource.wrap(
+        processIncludes(@embedFile(path), std.fs.path.dirname(path).?),
+    );
 }
 
 /// Used by loadShaderCode

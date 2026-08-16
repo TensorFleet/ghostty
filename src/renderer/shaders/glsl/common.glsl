@@ -1,4 +1,10 @@
-#version 430 core
+// NOTE: Shader sources deliberately do not contain a `#version` directive.
+// A dialect prelude (`#version 430 core` for desktop OpenGL contexts, or
+// `#version 310 es` plus default precision qualifiers for OpenGL ES
+// contexts) is prepended at comptime by `renderer/opengl/shaders.zig` and
+// the variant matching the live context is chosen at runtime. Sources must
+// therefore stay valid in both GLSL 430 core and GLSL ES 3.10; dialect
+// differences are handled with `#ifdef GL_ES` (predefined by ES compilers).
 
 // These are common definitions to be shared across shaders, the first
 // line of any shader that needs these should be `#include "common.glsl"`.
