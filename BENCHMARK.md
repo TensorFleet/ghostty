@@ -48,11 +48,62 @@ Caveats for interpretation:
   (GL: glFinish; Vulkan: fence wait), so the comparison is fair on
   threading/sync architecture.
 
-## Results
+## Results — x86_64 / radv (headless), 2026-08-18
 
-*(pending on-hardware runs — this section is filled in by the
-benchmark runs; see the summary table below)*
+Interim comparison run before Pi hardware access, on the same machine
+used for rendering verification: AMD Ryzen 9 9955HX iGPU (RADV, Mesa
+25.2.8), Ubuntu 24.04, GTK 4.14.5, headless sway 1.9 (GPU-backed
+wlroots headless; `zwp_linux_dmabuf_v1` v4). Both candidates are
+ReleaseFast builds of their branches at 191x51 cells, run in the same
+session with the updated harness (3 iterations per test; medians
+below; CPU% = ghostty process utime+stime over the test window).
+
+| Test | gles-branch, desktop GL 4.6 | vulkan-dmabuf (radv) |
+|---|---|---|
+| cat 50MB ASCII | **0.42 s** / 174% CPU | **0.44 s** / 169% CPU |
+| cat 200k colored lines | **0.28 s** / 165% CPU | **0.28 s** / 171% CPU |
+| seq 1..2000000 | **0.73 s** / 149% CPU | **0.73 s** / 152% CPU |
+| clear+redraw x400 | **0.14 s** / 83% CPU | **0.13 s** / 81% CPU |
+| RSS after bench | 218 MB | 215 MB |
+| idle CPU (5 s window) | 0.0% | 0.0% |
+
+Observations:
+
+- **The backends are indistinguishable on throughput** on a
+  desktop-class GPU: all workloads are dominated by the VT
+  parser/damage tracking, exactly as predicted in the methodology.
+  The important negative result: the Vulkan offscreen + dmabuf export
+  + GdkDmabufTexture + GtkPicture presentation path adds **no
+  measurable cost** vs the GLArea blit path — including the per-frame
+  fence wait, per-frame descriptor sets, per-frame GdkTexture
+  wrapping, and per-pass framebuffer creation.
+- Idle behavior is clean for both (no frame-clock spinning from the
+  Vulkan path's tick-callback redraw scheduling).
+- **GLES-mode caveat**: the gles-3.1-renderer branch could not be
+  pinned to an actual GLES context on this stack. GTK 4.14's GDK hands
+  the GLArea a desktop GL context here regardless of
+  `GHOSTTY_OPENGL_API=gles` (that knob's GTK 4.14/4.15 fallback relies
+  on GDK preferring GLES, which this GDK doesn't); forcing
+  `GDK_DEBUG=gl-disable-gl` broke GTK's own renderer ("No GL API
+  allowed" / no window), and capping desktop GL via
+  `MESA_GL_VERSION_OVERRIDE=3.0` just produced a GL 3.0 context that
+  ghostty correctly rejects. GLES 3.1 mode is a GTK 4.16+ path
+  (`GDK_DISABLE=gl-api`) and is already hardware-verified on the Pi
+  (GTK 4.22) by the GLES branch itself. On x86 the desktop-GL numbers
+  stand in for the GL-family backend.
+- Headless-compositor caveats: no real display/vsync pacing (sway's
+  headless output has no refresh-driven frame callbacks throttling the
+  compositor side), and window-content presentation is measured only
+  as far as the compositor's buffer import. Absolute numbers are not
+  comparable to a real seat; the *relative* comparison between
+  backends in the same session is the point.
+
+## Results — Raspberry Pi CM5 (pending)
+
+*(pending on-hardware runs)*
 
 ## Summary / verdict
 
-*(pending)*
+*(x86 interim: Vulkan-dmabuf achieves parity with the GL backend on a
+fast GPU — the presentation experiment costs nothing measurable there.
+The decisive numbers are the Pi's; pending.)*
