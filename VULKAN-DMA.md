@@ -146,8 +146,44 @@ scanning out frame N-1 while frame N renders.
 
 ## Verification status
 
+### x86_64 / radv (verified rendering)
+
+Full remote GUI verification on an AMD Ryzen 9 9955HX iGPU
+(RADV RAPHAEL_MENDOCINO, Mesa 25.2.8, Vulkan 1.4), Ubuntu 24.04,
+**GTK 4.14.5** (the oldest GTK with GdkDmabufTextureBuilder — all APIs
+used exist there), under a headless sway 1.9 session (wlroots headless
+backend with a real GPU renderer; `zwp_linux_dmabuf_v1` v4 advertised,
+so the GTK dmabuf import path is honestly exercised):
+
+- Vulkan device init, LINEAR-modifier dmabuf targets
+  (`modifier=0x0`, stride/offset from subresource layout), 3-target
+  swap chain, per-frame fence-wait + `GdkDmabufTextureBuilder` import:
+  all working; screenshot-verified correct output.
+- Correct: text/glyphs, per-cell backgrounds (SSBO path), 16-color +
+  truecolor fg/bg, bold/italic/underline, cursor, no vertical flip
+  (negative-viewport convention confirmed), color emoji in correct
+  channel order (red/green/blue squares — BGRA atlas + sRGB), live
+  window resize with target recreation (1920x1035 -> 900x655).
+
+Two real bugs were found and fixed during this bring-up, both
+invisible on paper and immediate on hardware:
+
+1. **size_allocate vfunc bypassed**: GhosttySurface extends AdwBin,
+   whose GtkBinLayout layout manager makes GTK skip the widget's
+   size_allocate vfunc entirely — the renderer never learned its size
+   and the surface never initialized. Fixed with an invisible
+   GtkDrawingArea overlay child (the one plain widget with a real
+   resize signal).
+2. **finalizeSurfaceInit on a dead copy** (`src/Surface.zig`): the
+   core called the hook on the local renderer variable *after* copying
+   it into `self.renderer`, so the apprt surface pointer the Vulkan
+   backend stores there was lost and every present() was silently
+   dropped. GL/Metal never noticed because their hooks store nothing.
+
+### CM5 / v3dv
+
 - Builds and links in the omarchy chroot (aarch64, zig 0.15.2,
   Debug and ReleaseFast) with `-Drenderer=vulkan`.
 - `ghostty +version` runs on the CM5 and reports
   `renderer.generic.Renderer(renderer.Vulkan)`.
-- On-hardware rendering status: see BENCHMARK.md.
+- On-hardware rendering + benchmarks: see BENCHMARK.md.
