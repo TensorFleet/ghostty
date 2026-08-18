@@ -199,8 +199,13 @@ pub fn present(self: *Vulkan, target: Target) !void {
 }
 
 /// Present the last presented target again.
+///
+/// Unlike the GL backend (whose GLArea framebuffer must be re-blitted
+/// every render cycle), the GtkPicture keeps displaying the last
+/// GdkDmabufTexture we handed it, and the underlying dmabuf still
+/// holds the last rendered frame. Nothing to do.
 pub fn presentLastTarget(self: *Vulkan) !void {
-    if (self.last_target) |target| try self.present(target);
+    _ = self;
 }
 
 /// Returns the options to use when constructing buffers.

@@ -186,7 +186,17 @@ pub const VertexAttr = struct {
 };
 
 /// Build the vertex attribute table for a vertex attributes struct.
+/// The table lives in static constant memory (container-level const).
 pub fn vertexAttrs(comptime T: type) []const VertexAttr {
+    const S = struct {
+        const attrs = computeVertexAttrs(T);
+    };
+    return &S.attrs;
+}
+
+fn computeVertexAttrs(
+    comptime T: type,
+) [@typeInfo(T).@"struct".fields.len]VertexAttr {
     const fields = @typeInfo(T).@"struct".fields;
     comptime var attrs: [fields.len]VertexAttr = undefined;
     comptime {
@@ -252,8 +262,7 @@ pub fn vertexAttrs(comptime T: type) []const VertexAttr {
             };
         }
     }
-    const frozen = attrs;
-    return &frozen;
+    return attrs;
 }
 
 pub const DRM_FORMAT_MOD_LINEAR: u64 = 0;
