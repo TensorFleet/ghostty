@@ -67,8 +67,12 @@ last_target: ?Target = null,
 
 /// Lazily-created state used to present a target on OpenGL ES, where
 /// presentation is a draw rather than a framebuffer blit (see `present`).
-/// Not destroyed in deinit: like all other GL objects here, it dies with
-/// the GL context.
+///
+/// Released in `displayUnrealized` (where the GTK apprt guarantees the
+/// GL context is current), with a defensive release in `deinit` as well.
+/// This matters because GTK GL contexts share a display-wide share
+/// group: objects that merely get abandoned outlive the surface and
+/// leak for the lifetime of the display.
 present_state: ?PresentState = null,
 
 const PresentState = struct {
@@ -89,7 +93,22 @@ pub fn init(alloc: Allocator, opts: rendererpkg.Options) error{}!OpenGL {
 }
 
 pub fn deinit(self: *OpenGL) void {
+    // Defensive: normally the present state was already released in
+    // displayUnrealized (with the context current). If we get here with
+    // it still set and no context current, the delete calls dispatch to
+    // no-ops (glvnd), which is no worse than not calling them.
+    self.releasePresentState();
     self.* = undefined;
+}
+
+/// Release the GL objects owned by the ES present pipeline, if any.
+/// Requires the GL context to be current to actually free them.
+fn releasePresentState(self: *OpenGL) void {
+    if (self.present_state) |state| {
+        state.program.destroy();
+        state.vao.destroy();
+        self.present_state = null;
+    }
 }
 
 /// 32-bit windows cross-compilation breaks with `.c` for some reason, so...
@@ -315,6 +334,17 @@ pub fn displayRealized(self: *const OpenGL) void {
 
         else => @compileError("only GTK should be calling displayRealized"),
     }
+}
+
+/// Called by the generic renderer when the display is unrealized. The
+/// GTK apprt makes the GL context current before this, so it is the
+/// right place to release GL objects that aren't owned by the swap
+/// chain or the shader pipelines (which the generic renderer releases
+/// itself right after this hook). GTK GL contexts share a display-wide
+/// share group, so merely abandoning objects would leak them for the
+/// display's lifetime, once per opened-and-closed surface.
+pub fn displayUnrealized(self: *OpenGL) void {
+    self.releasePresentState();
 }
 
 /// Actions taken before doing anything in `drawFrame`.
