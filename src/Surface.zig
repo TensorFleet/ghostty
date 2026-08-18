@@ -695,7 +695,13 @@ pub fn init(
 
     // Give the renderer one more opportunity to finalize any surface
     // setup on the main thread prior to spinning up the rendering thread.
-    try renderer_impl.finalizeSurfaceInit(rt_surface);
+    //
+    // NOTE: this must go through self.renderer (not the local
+    // renderer_impl, which was *copied* into self above): the Vulkan
+    // backend stores the apprt surface pointer here for presentation,
+    // and a mutation of the dead local would be lost. The GL/Metal
+    // backends never noticed because their hooks store nothing.
+    try self.renderer.finalizeSurfaceInit(rt_surface);
 
     // Start our renderer thread
     self.renderer_thr = try std.Thread.spawn(
