@@ -180,10 +180,15 @@ invisible on paper and immediate on hardware:
    backend stores there was lost and every present() was silently
    dropped. GL/Metal never noticed because their hooks store nothing.
 
-### CM5 / v3dv
+### CM5 / v3dv (verified rendering)
 
-- Builds and links in the omarchy chroot (aarch64, zig 0.15.2,
-  Debug and ReleaseFast) with `-Drenderer=vulkan`.
-- `ghostty +version` runs on the CM5 and reports
-  `renderer.generic.Renderer(renderer.Vulkan)`.
-- On-hardware rendering + benchmarks: see BENCHMARK.md.
+Verified on the live omarchy Hyprland seat session (2560x1600, GTK
+4.22.4, Mesa 26.1.7 v3dv, Vulkan 1.3.354 on V3D 7.1.10.2),
+screenshot-confirmed: correct glyphs/colors/per-cell backgrounds,
+color emoji in correct channel order, cursor, window transparency
+(premultiplied dmabuf composited by Hyprland), clean resize. LINEAR
+modifier accepted by v3dv for color-attachment + export
+(4096x4096 max — a hard ceiling for this design on wider displays);
+vertex-stage SSBOs confirmed supported by v3dv (8/stage), so the
+unmodified cell shaders run as-is. Benchmarks and the final verdict:
+see BENCHMARK.md.
