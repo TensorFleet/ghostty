@@ -29,22 +29,37 @@ const uint ATLAS_COLOR = 1u;
 const uint NO_MIN_CONTRAST = 1u;
 const uint IS_CURSOR_GLYPH = 2u;
 
-out CellTextVertexOut {
-    flat uint atlas;
-    flat vec4 color;
-    flat vec4 bg_color;
-    vec2 tex_coord;
-} out_data;
+// NOTE: We use plain vertex outputs rather than an interface block
+// because input/output blocks aren't core in GLSL ES 3.10 (they need
+// EXT_shader_io_blocks), and this source must compile as both GLSL
+// 430 core and GLSL ES 3.10.
+flat out uint v_atlas;
+flat out vec4 v_color;
+out vec2 v_tex_coord;
 
-layout(binding = 1, std430) readonly buffer bg_cells {
-    uint bg_colors[];
-};
+// The grid cell this glyph belongs to; the fragment shader uses it to
+// load the cell's background color from the bg_cells storage buffer.
+//
+// The background color read used to live in this (vertex) stage, but
+// vertex-stage storage buffer support is optional: both GL 4.3 and
+// GLES 3.1 permit GL_MAX_VERTEX_SHADER_STORAGE_BLOCKS == 0, and Mesa's
+// v3d driver (Raspberry Pi 4/5) really does report 0 for the vertex
+// stage while fully supporting fragment-stage storage buffers (which
+// cell_bg.f.glsl already requires). So the read now happens in the
+// fragment stage on all hardware.
+flat out uvec2 v_grid_pos;
+
+// Whether the fragment shader should apply minimum-contrast adjustment
+// to v_color against the cell background. Non-zero only when a minimum
+// contrast is configured, the glyph allows it, and the color was not
+// replaced by the cursor color below (matching the original order of
+// operations: min contrast first, cursor color override second).
+flat out uint v_apply_min_contrast;
 
 void main() {
-    uvec2 grid_size = unpack2u16(grid_size_packed_2u16);
     uvec2 cursor_pos = unpack2u16(cursor_pos_packed_2u16);
-    bool cursor_wide = (bools & CURSOR_WIDE) != 0;
-    bool use_linear_blending = (bools & USE_LINEAR_BLENDING) != 0;
+    bool cursor_wide = (bools & CURSOR_WIDE) != 0u;
+    bool use_linear_blending = (bools & USE_LINEAR_BLENDING) != 0u;
 
     // Convert the grid x, y into world space x, y by accounting for cell size
     vec2 cell_pos = cell_size * vec2(grid_pos);
@@ -69,7 +84,8 @@ void main() {
     corner.x = float(vid == 1 || vid == 3);
     corner.y = float(vid == 2 || vid == 3);
 
-    out_data.atlas = atlas;
+    v_atlas = atlas;
+    v_grid_pos = grid_pos;
 
     //              === Grid Cell ===
     //      +X
@@ -110,37 +126,28 @@ void main() {
     // Calculate the texture coordinate in pixels. This is NOT normalized
     // (between 0.0 and 1.0), and does not need to be, since the texture will
     // be sampled with pixel coordinate mode.
-    out_data.tex_coord = vec2(glyph_pos) + vec2(glyph_size) * corner;
+    v_tex_coord = vec2(glyph_pos) + vec2(glyph_size) * corner;
 
     // Get our color. We always fetch a linearized version to
     // make it easier to handle minimum contrast calculations.
-    out_data.color = load_color(color, true);
-    // Get the BG color
-    out_data.bg_color = load_color(
-            unpack4u8(bg_colors[grid_pos.y * grid_size.x + grid_pos.x]),
-            true
-        );
-    // Blend it with the global bg color
-    vec4 global_bg = load_color(
-            unpack4u8(bg_color_packed_4u8),
-            true
-        );
-    out_data.bg_color += global_bg * vec4(1.0 - out_data.bg_color.a);
-
-    // If we have a minimum contrast, we need to check if we need to
-    // change the color of the text to ensure it has enough contrast
-    // with the background.
-    if (min_contrast > 1.0f && (glyph_bools & NO_MIN_CONTRAST) == 0) {
-        // Ensure our minimum contrast
-        out_data.color = contrasted_color(min_contrast, out_data.color, out_data.bg_color);
-    }
+    v_color = load_color(color, true);
 
     // Check if current position is under cursor (including wide cursor)
-    bool is_cursor_pos = ((grid_pos.x == cursor_pos.x) || (cursor_wide && (grid_pos.x == (cursor_pos.x + 1)))) && (grid_pos.y == cursor_pos.y);
+    bool is_cursor_pos = ((grid_pos.x == cursor_pos.x) || (cursor_wide && (grid_pos.x == (cursor_pos.x + 1u)))) && (grid_pos.y == cursor_pos.y);
 
     // If this cell is the cursor cell, but we're not processing
     // the cursor glyph itself, then we need to change the color.
-    if ((glyph_bools & IS_CURSOR_GLYPH) == 0 && is_cursor_pos) {
-        out_data.color = load_color(unpack4u8(cursor_color_packed_4u8), use_linear_blending);
+    bool cursor_color_override = (glyph_bools & IS_CURSOR_GLYPH) == 0u && is_cursor_pos;
+    if (cursor_color_override) {
+        v_color = load_color(unpack4u8(cursor_color_packed_4u8), use_linear_blending);
     }
+
+    // If we have a minimum contrast, the fragment shader needs to check
+    // the color against the cell's background color (which it loads from
+    // the bg_cells storage buffer).
+    v_apply_min_contrast = uint(
+            min_contrast > 1.0f &&
+                (glyph_bools & NO_MIN_CONTRAST) == 0u &&
+                !cursor_color_override
+        );
 }

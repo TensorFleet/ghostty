@@ -1,14 +1,26 @@
 #include "common.glsl"
 
-layout(binding = 0) uniform sampler2DRect atlas_grayscale;
-layout(binding = 1) uniform sampler2DRect atlas_color;
+// The glyph atlases, sampled with texelFetch at integer pixel
+// coordinates. We use regular 2D textures rather than rectangle
+// textures because GLSL ES has no sampler2DRect; texelFetch with
+// unnormalized coordinates is exactly equivalent for our usage
+// (nearest filtering, pixel-aligned quads).
+layout(binding = 0) uniform sampler2D atlas_grayscale;
+layout(binding = 1) uniform sampler2D atlas_color;
 
-in CellTextVertexOut {
-    flat uint atlas;
-    flat vec4 color;
-    flat vec4 bg_color;
-    vec2 tex_coord;
-} in_data;
+// See cell_text.v.glsl for why these are plain inputs
+// rather than an interface block.
+flat in uint v_atlas;
+flat in vec4 v_color;
+in vec2 v_tex_coord;
+flat in uvec2 v_grid_pos;
+flat in uint v_apply_min_contrast;
+
+// The per-cell background colors; see cell_text.v.glsl for why this is
+// read in the fragment stage rather than the vertex stage.
+layout(binding = 1, std430) readonly buffer bg_cells {
+    uint bg_colors[];
+};
 
 // Values `atlas` can take.
 const uint ATLAS_GRAYSCALE = 0u;
@@ -18,15 +30,41 @@ const uint ATLAS_COLOR = 1u;
 layout(location = 0) out vec4 out_FragColor;
 
 void main() {
-    bool use_linear_blending = (bools & USE_LINEAR_BLENDING) != 0;
-    bool use_linear_correction = (bools & USE_LINEAR_CORRECTION) != 0;
+    bool use_linear_blending = (bools & USE_LINEAR_BLENDING) != 0u;
+    bool use_linear_correction = (bools & USE_LINEAR_CORRECTION) != 0u;
 
-    switch (in_data.atlas) {
+    uvec2 grid_size = unpack2u16(grid_size_packed_2u16);
+
+    // Load the cell's background color, always linearized, to
+    // make it easier to handle minimum contrast calculations.
+    vec4 bg_color = load_color(
+            unpack4u8(bg_colors[v_grid_pos.y * grid_size.x + v_grid_pos.x]),
+            true
+        );
+    // Blend it with the global bg color
+    vec4 global_bg = load_color(
+            unpack4u8(bg_color_packed_4u8),
+            true
+        );
+    bg_color += global_bg * vec4(1.0 - bg_color.a);
+
+    // Our input color is always linear.
+    vec4 in_color = v_color;
+
+    // If we have a minimum contrast, we need to check if we need to
+    // change the color of the text to ensure it has enough contrast
+    // with the background. The vertex shader precomputed whether this
+    // applies (it is skipped for some glyphs and for cursor colors).
+    if (v_apply_min_contrast != 0u) {
+        // Ensure our minimum contrast
+        in_color = contrasted_color(min_contrast, in_color, bg_color);
+    }
+
+    switch (v_atlas) {
         default:
         case ATLAS_GRAYSCALE:
         {
-            // Our input color is always linear.
-            vec4 color = in_data.color;
+            vec4 color = in_color;
 
             // If we're not doing linear blending, then we need to
             // re-apply the gamma encoding to our color manually.
@@ -40,7 +78,7 @@ void main() {
             }
 
             // Fetch our alpha mask for this pixel.
-            float a = texture(atlas_grayscale, in_data.tex_coord).r;
+            float a = texelFetch(atlas_grayscale, ivec2(v_tex_coord), 0).r;
 
             // Linear blending weight correction corrects the alpha value to
             // produce blending results which match gamma-incorrect blending.
@@ -55,7 +93,7 @@ void main() {
                 //
                 // This yields virtually identical results for grayscale blending,
                 // and very similar but non-identical results for color blending.
-                vec4 bg = in_data.bg_color;
+                vec4 bg = bg_color;
                 float fg_l = luminance(color.rgb);
                 float bg_l = luminance(bg.rgb);
                 // To avoid numbers going haywire, we don't apply correction
@@ -79,7 +117,7 @@ void main() {
         {
             // For now, we assume that color glyphs
             // are already premultiplied linear colors.
-            vec4 color = texture(atlas_color, in_data.tex_coord);
+            vec4 color = texelFetch(atlas_color, ivec2(v_tex_coord), 0);
 
             // If we are doing linear blending, we can return this right away.
             if (use_linear_blending) {
