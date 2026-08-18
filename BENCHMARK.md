@@ -98,12 +98,84 @@ Observations:
   comparable to a real seat; the *relative* comparison between
   backends in the same session is the point.
 
-## Results — Raspberry Pi CM5 (pending)
+## Results — Raspberry Pi CM5, 2026-08-18
 
-*(pending on-hardware runs)*
+The real target. Live seat session: Hyprland (omarchy), 2560x1600
+display, GTK 4.22.4, Mesa 26.1.7 (v3d GL / v3dv Vulkan), terminal
+174x44 cells. All three candidates ReleaseFast, run in the same
+session via the same harness (3 iterations; medians below; CPU% =
+ghostty process only). Context per candidate verified from logs:
+GLES = `loaded OpenGL ES 3.1` (native v3d), swGL =
+`LIBGL_ALWAYS_SOFTWARE=1` llvmpipe desktop GL 4.6.
+
+| Test | vulkan-dmabuf (v3dv) | GLES 3.1 (v3d) | software GL (llvmpipe) |
+|---|---|---|---|
+| cat 50MB ASCII | **3.84 s** / 111% | 4.74 s / 80% | 9.58 s / 351% |
+| cat 200k colored lines | **1.94 s** / 110% | 2.75 s / 78% | 3.29 s / 347% |
+| seq 1..2000000 | **2.24 s** / 104% | 3.19 s / 75% | 7.88 s / 333% |
+| clear+redraw x400 | 0.32 s / 62% | **0.29 s** / 41% | 0.85 s / 320% |
+| RSS after bench | 150 MB | 148 MB | 425 MB |
+| idle CPU (5 s) | 0.2% | 0.4% | — |
+| V3D GPU BO delta (app running vs not) | 109 MB | 62 MB | n/a (CPU renderer) |
+
+v3dv capability notes (probed on device): Vulkan 1.3.354 on V3D
+7.1.10.2; LINEAR modifier supports color attachment + dmabuf export
+(max 4096x4096 — a hard width ceiling for this design on >4K
+displays); Broadcom UIF modifier also exportable (untried); vertex
+SSBOs fully supported (8/stage) — the v3d *GL* driver's
+zero-vertex-SSBO limitation does not exist on the Vulkan side, so the
+cell_text shader runs unmodified.
+
+### Interpretation
+
+- **Vulkan-dmabuf is 19–30% faster on sustained throughput** than the
+  GLES backend on this hardware, at the cost of ~35% more CPU in the
+  ghostty process and ~47 MB more GPU memory (exactly the
+  triple-buffered 2560x1600 BGRA dmabuf targets, 3 x ~16.4 MB;
+  a 2-deep swap chain would nearly halve it).
+- The GLES backend's lower CPU + higher wall time is consistent with
+  its present path (sRGB re-encode draw + GLArea swapbuffer through
+  GTK's GL machinery) blocking the main thread longer per frame:
+  frames are more expensive, so fewer render during a flood, and the
+  visible-throughput pipeline drains slower even though total CPU work
+  is lower.
+- clear+redraw (full-screen damage, tiny content) is a wash — both
+  hardware backends handle full-frame clears trivially.
+- Software GL confirms why any of this matters: 2–3.5x slower with
+  all four cores saturated and ~3x the memory. On a Pi this is the
+  difference between usable and not.
+- Idle is clean everywhere (no frame-clock spinning from the
+  tick-callback redraw scheduling).
+
+Caveats: single-window benchmarks; CPU% excludes the compositor
+(both hardware paths hand Hyprland a GPU buffer — GLArea via GTK's GL
+texture, Vulkan via dmabuf — so compositor-side cost is comparable);
+kitty-graphics and custom-shader workloads not benchmarked (the
+Vulkan branch doesn't support custom shaders).
 
 ## Summary / verdict
 
-*(x86 interim: Vulkan-dmabuf achieves parity with the GL backend on a
-fast GPU — the presentation experiment costs nothing measurable there.
-The decisive numbers are the Pi's; pending.)*
+**Rendering:** the Vulkan-dmabuf design works end-to-end on the CM5
+exactly as designed — offscreen v3dv rendering, LINEAR dmabuf export,
+GdkDmabufTexture/GtkPicture presentation through GTK 4.22 and
+Hyprland, with correct colors/emoji/transparency and clean resize.
+
+**Performance:** Vulkan-dmabuf is the fastest terminal pipeline on
+this hardware (19–30% over GLES on throughput), trading ~35% more
+process CPU and ~47 MB more GPU memory. The x86/radv run showed the
+same design is at parity with desktop GL on a fast GPU — i.e. the
+dmabuf presentation path costs nothing measurable anywhere tested.
+
+**Worth pursuing?** As an experiment: a clear success — the "GTK has
+no Vulkan surface" problem is solved cleanly by dmabuf export, and on
+the Pi it is measurably the fastest option. As engineering advice for
+this hardware: the GLES 3.1 port remains the pragmatic choice — it is
+a ~5-patch diff with an upstream path, while the Vulkan backend is a
+new backend plus GTK apprt surgery (a permanent fork today), still
+missing custom shaders and the inspector, and its throughput edge
+buys little in interactive use where both backends are already fluid.
+The Vulkan backend becomes the right call if the goals expand beyond
+what GL can express (explicit sync/present timing, HDR, or dropping
+GL system-wide), or if upstream ever grows interest in a Vulkan
+backend — in which case this branch demonstrates the entire shape of
+the solution, including the two core-code bugs it flushed out.
