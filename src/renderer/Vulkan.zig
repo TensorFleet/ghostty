@@ -1,31 +1,20 @@
-//! Graphics API wrapper for Vulkan (SKELETON / feasibility prototype).
+//! Graphics API wrapper for Vulkan with dmabuf presentation.
 //!
-//! This implements the full GraphicsAPI contract consumed by
-//! `renderer/generic.zig` (see the interface documentation there and in
-//! `OpenGL.zig` / `Metal.zig`), selected with `-Drenderer=vulkan`.
+//! Rendering: real VkDevice (v3dv on the Pi CM5), the ported SPIR-V
+//! pipelines, host-visible buffers, staged texture uploads. All GPU
+//! work happens on the GTK main thread (must_draw_from_app_thread).
 //!
-//! WHAT IS REAL:
-//!   - The type surface: every type/method generic.zig requires exists
-//!     with the correct signature, and `GenericRenderer(Vulkan)`
-//!     compiles as the app's renderer.
-//!   - Shader translation: ghostty's GLSL shaders ported to
-//!     Vulkan-dialect GLSL and compiled to SPIR-V, embedded and
-//!     magic-checked at comptime + pipeline init
-//!     (see vulkan/shaders.zig, vulkan/Pipeline.zig).
+//! Presentation: each frame renders into an offscreen VkImage whose
+//! memory is exported as a dmabuf (VK_EXT_external_memory_dma_buf,
+//! LINEAR layout — see vulkan/Target.zig). present() hands the fd to
+//! the GTK apprt, which wraps it in a GdkDmabufTexture and sets it as
+//! the paintable of the surface's GtkPicture. On Wayland GSK can pass
+//! the dmabuf through to the compositor without a copy.
 //!
-//! WHAT IS STUBBED (every stub is marked at its definition):
-//!   - No VkInstance/VkDevice is created; vulkan/vk.zig contains
-//!     placeholder handles, not real bindings; nothing links libvulkan.
-//!   - Buffers/textures/samplers track metadata but own no GPU memory;
-//!     uploads are dropped.
-//!   - RenderPass.step records nothing; Frame.complete submits nothing
-//!     and always reports `.healthy`.
-//!   - present() is a no-op: the dmabuf -> GTK presentation path
-//!     (ANALYSIS.md section 4, option A) is design-only.
-//!   - surfaceSize() returns the size captured at init and never
-//!     observes resizes (real impl: tracked via apprt resize events /
-//!     swapchain-equivalent recreation).
-//!   - Custom (shadertoy) shaders are ignored with a warning.
+//! Synchronization: the frame's command buffer is fence-waited before
+//! present (GL-backend-equivalent of glFinish), so the consumer never
+//! observes a partially rendered buffer. swap_chain_count = 3 keeps
+//! previously presented dmabufs alive while the compositor uses them.
 pub const Vulkan = @This();
 
 const std = @import("std");
@@ -48,42 +37,47 @@ pub const Buffer = bufferpkg.Buffer;
 pub const Sampler = @import("vulkan/Sampler.zig");
 pub const Texture = @import("vulkan/Texture.zig");
 pub const shaders = @import("vulkan/shaders.zig");
+const vk = @import("vulkan/vk.zig");
 
-/// Custom shaders would be cross-compiled to GLSL for now; a real
-/// backend adds a `.spirv` arm to `shadertoy.Target` and consumes
-/// shadertoy.zig's SPIR-V intermediate directly (it already exists).
+/// Custom (shadertoy) shaders are not supported by this experiment;
+/// the decl must exist for generic.zig. A real implementation would
+/// add a `.spirv` arm to shadertoy.Target and consume shadertoy.zig's
+/// SPIR-V intermediate directly.
 pub const custom_shader_target: shadertoy.Target = .glsl;
 
 /// Vulkan's fragcoord origin is top-left (+Y down), like Metal.
 pub const custom_shader_y_is_down = true;
 
-/// Frames in flight. The skeleton uses 1 (synchronous, like the GL
-/// backend). A real implementation would use 2-3 with per-frame
-/// command buffers + timeline semaphore, like the Metal backend's
-/// triple buffering (the generic renderer supports this via
-/// `swap_chain_count` already).
-pub const swap_chain_count = 1;
+/// Number of offscreen targets rotated by the generic renderer. Three
+/// (like Metal) so the compositor can still be reading frame N-1/N-2's
+/// dmabuf while we render frame N.
+pub const swap_chain_count = 3;
 
 const log = std.log.scoped(.vulkan);
 
 alloc: Allocator,
 
+/// The shared (refcounted) device context.
+device: *vk.Device,
+
 /// Alpha blending mode (written back by generic.zig on config change).
 blending: configpkg.Config.AlphaBlending,
 
-/// STUB: size captured at init; a real implementation derives this
-/// from the current surface/swapchain extent.
+/// Current surface size in pixels; updated by the GTK apprt on widget
+/// resize via `setSurfaceSize` (both on the main thread).
 size: struct { width: u32, height: u32 },
+
+/// The apprt surface we present into; set in finalizeSurfaceInit.
+surface: ?*apprt.Surface = null,
 
 /// The most recently presented target, in case we need to present it again.
 last_target: ?Target = null,
 
-pub fn init(alloc: Allocator, opts: rendererpkg.Options) error{}!Vulkan {
-    // STUB: real impl: create VkInstance (via dlopen'd loader),
-    // pick a physical device, create device + graphics queue,
-    // command pool, descriptor pool, pipeline cache.
+pub fn init(alloc: Allocator, opts: rendererpkg.Options) !Vulkan {
+    const device = try vk.deviceRef(alloc);
     return .{
         .alloc = alloc,
+        .device = device,
         .blending = opts.config.blending,
         .size = .{
             .width = opts.size.screen.width,
@@ -93,34 +87,27 @@ pub fn init(alloc: Allocator, opts: rendererpkg.Options) error{}!Vulkan {
 }
 
 pub fn deinit(self: *Vulkan) void {
-    // STUB: real impl: vkDeviceWaitIdle + destroy all device objects.
+    vk.deviceUnref();
     self.* = undefined;
 }
 
 /// This is called early right after surface creation.
 pub fn surfaceInit(surface: *apprt.Surface) !void {
     _ = surface;
-    // Nothing to do: Vulkan needs no context made current. The real
-    // implementation would validate Vulkan availability here so the
-    // apprt can show its error UI early if the ICD is missing.
-    log.info("vulkan skeleton surfaceInit (no-op)", .{});
+    // Vulkan needs no context made current; device creation happens in
+    // init (and fails there with a clear log if no ICD/device exists).
 }
 
-/// This is called just prior to spinning up the renderer thread for
-/// final main thread setup requirements.
-pub fn finalizeSurfaceInit(self: *const Vulkan, surface: *apprt.Surface) !void {
-    _ = self;
-    _ = surface;
-    // Real impl (presentation option A1): capture the GdkSurface /
-    // widget the dmabuf textures will be attached to.
+/// Called just prior to spinning up the renderer thread; store the
+/// apprt surface used for presentation.
+pub fn finalizeSurfaceInit(self: *Vulkan, surface: *apprt.Surface) !void {
+    self.surface = surface;
 }
 
 /// Callback called by renderer.Thread when it begins.
 pub fn threadEnter(self: *const Vulkan, surface: *apprt.Surface) !void {
     _ = self;
     _ = surface;
-    // Unlike GL, Vulkan work may happen fully on the renderer thread;
-    // nothing to set up here.
 }
 
 /// Callback called by renderer.Thread when it exits.
@@ -131,13 +118,17 @@ pub fn threadExit(self: *const Vulkan) void {
 /// Called by the GTK apprt when the widget is realized.
 pub fn displayRealized(self: *const Vulkan) void {
     _ = self;
-    // STUB: real impl: (re)create presentation resources.
 }
 
 /// Called by the GTK apprt when the widget is unrealized.
 pub fn displayUnrealized(self: *const Vulkan) void {
     _ = self;
-    // STUB: real impl: release presentation resources.
+}
+
+/// Called by the GTK apprt when the render widget is resized.
+/// Width/height are in pixels.
+pub fn setSurfaceSize(self: *Vulkan, width: u32, height: u32) void {
+    self.size = .{ .width = width, .height = height };
 }
 
 /// Actions taken before doing anything in `drawFrame`.
@@ -164,7 +155,6 @@ pub fn initShaders(
 
 /// Get the current size of the runtime surface.
 pub fn surfaceSize(self: *const Vulkan) !struct { width: u32, height: u32 } {
-    // STUB: returns the init-time size forever; see field doc.
     return .{ .width = self.size.width, .height = self.size.height };
 }
 
@@ -177,12 +167,34 @@ pub fn initTarget(self: *const Vulkan, width: usize, height: usize) !Target {
     });
 }
 
-/// Present the provided target.
+/// Present the provided target: dup the exported dmabuf fd and hand it
+/// to the GTK apprt (main thread) to wrap in a GdkDmabufTexture.
 pub fn present(self: *Vulkan, target: Target) !void {
-    // STUB: real impl (ANALYSIS.md section 4, option A): export the
-    // target image as a dmabuf and hand it to the GTK main thread
-    // (GdkDmabufTextureBuilder, or EGLImage import into the existing
-    // GLArea), with a sync-file fence for correctness.
+    const surface = self.surface orelse return;
+
+    if (comptime !@hasDecl(apprt.Surface, "presentDmabuf")) {
+        log.warn("apprt has no dmabuf presentation support", .{});
+        return;
+    }
+
+    // The builder borrows the fd until the texture is destroyed; give
+    // it its own dup so target teardown order doesn't matter.
+    const fd = std.posix.dup(target.fd) catch |err| {
+        log.err("dmabuf fd dup failed err={}", .{err});
+        return err;
+    };
+    errdefer std.posix.close(fd);
+
+    try surface.presentDmabuf(.{
+        .fd = fd,
+        .width = @intCast(target.width),
+        .height = @intCast(target.height),
+        .stride = target.stride,
+        .offset = target.offset,
+        .fourcc = vk.DRM_FORMAT_ARGB8888,
+        .modifier = target.modifier,
+    });
+
     self.last_target = target;
 }
 

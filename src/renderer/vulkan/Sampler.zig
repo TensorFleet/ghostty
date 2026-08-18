@@ -1,11 +1,10 @@
 //! Sampler abstraction, mirroring `opengl/Sampler.zig`.
-//!
-//! STUB: no VkSampler is created.
 const Self = @This();
 
 const std = @import("std");
 
 const vk = @import("vk.zig");
+const c = vk.c;
 
 const Texture = @import("Texture.zig");
 
@@ -19,21 +18,22 @@ pub const Options = struct {
     wrap_t: Texture.Wrap,
 };
 
-/// Placeholder for the underlying VkSampler.
-sampler: vk.SamplerHandle,
+/// The underlying VkSampler.
+sampler: c.VkSampler,
 
-pub const Error = error{
-    /// A Vulkan API call failed.
-    VulkanFailed,
-};
+pub const Error = vk.Error;
 
 pub fn init(opts: Options) Error!Self {
-    // STUB: real impl: vkCreateSampler.
-    _ = opts;
-    return .{ .sampler = .{} };
+    return .{ .sampler = try Texture.createSampler(
+        opts.min_filter,
+        opts.mag_filter,
+        opts.wrap_s,
+        opts.wrap_t,
+    ) };
 }
 
 pub fn deinit(self: Self) void {
-    // STUB: real impl: vkDestroySampler.
-    _ = self;
+    if (self.sampler == null) return;
+    const d = vk.dev();
+    d.vk.vkDestroySampler(d.device, self.sampler, null);
 }

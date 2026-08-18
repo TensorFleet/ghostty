@@ -20,18 +20,19 @@ Overlay terminal_page {
     hexpand: true;
     vexpand: true;
 
-    GLArea gl_area {
-      realize => $gl_realize();
-      unrealize => $gl_unrealize();
-      render => $gl_render();
-      resize => $gl_resize();
+    // Vulkan-dmabuf experiment: the terminal is rendered offscreen by
+    // Vulkan and presented as a GdkDmabufTexture set as this Picture's
+    // paintable. Realize/unrealize map to the renderer's display
+    // lifecycle; resize is handled by the GhosttySurface size_allocate
+    // vfunc (Picture has no resize signal).
+    Picture render_area {
+      realize => $render_realize();
+      unrealize => $render_unrealize();
       hexpand: true;
       vexpand: true;
       focusable: true;
       focus-on-click: true;
-      has-stencil-buffer: false;
-      has-depth-buffer: false;
-      allowed-apis: gl;
+      content-fit: fill;
     }
 
     PopoverMenu context_menu {

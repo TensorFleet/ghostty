@@ -595,9 +595,19 @@ pub const Surface = extern struct {
         /// shows up taking the full bounds of a split view.
         zoom: bool = false,
 
-        /// The GLAarea that renders the actual surface. This is a binding
-        /// to the template so it doesn't have to be unrefed manually.
-        gl_area: *gtk.GLArea,
+        /// The Picture displaying the terminal contents. The Vulkan
+        /// renderer draws offscreen and presents dmabuf-backed
+        /// GdkTextures as this picture's paintable. Template binding.
+        render_area: *gtk.Picture,
+
+        /// True when a redraw tick callback is pending on render_area.
+        redraw_pending: bool = false,
+
+        /// True when displayUnrealized has been called and the display
+        /// has not been re-realized yet. Used to keep the renderer's
+        /// realize/unrealize callbacks balanced regardless of GTK's
+        /// realize/allocate ordering.
+        display_unrealized: bool = false,
 
         /// The labels for the left/right sides of the URL hover tooltip.
         url_left: *gtk.Label,
@@ -792,7 +802,88 @@ pub const Surface = extern struct {
     /// then we should force a redraw.
     pub fn redraw(self: *Self) void {
         const priv = self.private();
-        priv.gl_area.queueRender();
+        if (priv.redraw_pending) return;
+        priv.redraw_pending = true;
+        _ = priv.render_area.as(gtk.Widget).addTickCallback(
+            redrawTick,
+            self,
+            null,
+        );
+    }
+
+    /// Frame-clock tick driving the renderer: mirrors the GLArea
+    /// render callback of the GL backend (drawFrame on the main
+    /// thread, paced by the frame clock, coalescing redraw requests).
+    fn redrawTick(
+        _: *gtk.Widget,
+        _: *gdk.FrameClock,
+        ud: ?*anyopaque,
+    ) callconv(.c) c_int {
+        const self: *Self = @ptrCast(@alignCast(ud.?));
+        const priv = self.private();
+        priv.redraw_pending = false;
+        if (priv.core_surface) |surface| {
+            surface.renderer.drawFrame(true) catch |err| {
+                log.warn("failed to draw frame err={}", .{err});
+            };
+        }
+        return 0; // G_SOURCE_REMOVE
+    }
+
+    /// Present a dmabuf-exported frame from the Vulkan renderer:
+    /// wrap it in a GdkDmabufTexture and set it as the render_area's
+    /// paintable. Called on the main thread from the renderer's
+    /// present(). The fd is owned by the texture (closed by its
+    /// destroy callback); the builder itself borrows it.
+    pub const DmabufPresent = struct {
+        fd: std.posix.fd_t,
+        width: u32,
+        height: u32,
+        stride: u32,
+        offset: u32,
+        fourcc: u32,
+        modifier: u64,
+    };
+
+    pub fn presentDmabuf(self: *Self, frame: DmabufPresent) !void {
+        const priv = self.private();
+        const widget = priv.render_area.as(gtk.Widget);
+
+        const builder = gdk.DmabufTextureBuilder.new();
+        defer builder.as(gobject.Object).unref();
+        builder.setDisplay(widget.getDisplay());
+        builder.setWidth(frame.width);
+        builder.setHeight(frame.height);
+        builder.setFourcc(frame.fourcc);
+        builder.setModifier(frame.modifier);
+        builder.setNPlanes(1);
+        builder.setFd(0, frame.fd);
+        builder.setStride(0, frame.stride);
+        builder.setOffset(0, frame.offset);
+        builder.setPremultiplied(1);
+
+        var err_: ?*glib.Error = null;
+        const texture = builder.build(
+            dmabufTextureDestroy,
+            @ptrFromInt(@as(usize, @intCast(frame.fd))),
+            &err_,
+        ) orelse {
+            if (err_) |e| {
+                log.warn("dmabuf texture import failed: {s}", .{
+                    e.f_message orelse "(no message)",
+                });
+                e.free();
+            }
+            return error.DmabufImportFailed;
+        };
+
+        priv.render_area.setPaintable(texture.as(gdk.Paintable));
+        texture.as(gobject.Object).unref();
+    }
+
+    fn dmabufTextureDestroy(data: ?*anyopaque) callconv(.c) void {
+        const fd: std.posix.fd_t = @intCast(@intFromPtr(data));
+        std.posix.close(fd);
     }
 
     /// Callback used to determine whether border should be shown around the
@@ -1322,7 +1413,7 @@ pub const Surface = extern struct {
         // Get the keyvals for this event.
         const keyval_unicode = gdk.keyvalToUnicode(keyval);
         const keyval_unicode_unshifted: u21 = gtk_key.keyvalUnicodeUnshifted(
-            priv.gl_area.as(gtk.Widget),
+            priv.render_area.as(gtk.Widget),
             key_event,
             keycode,
         );
@@ -1454,9 +1545,9 @@ pub const Surface = extern struct {
         x: f64,
         y: f64,
     ) struct { x: f64, y: f64 } {
-        const gl_area = self.private().gl_area;
+        const render_area = self.private().render_area;
         const scale_factor: f64 = @floatFromInt(
-            gl_area.as(gtk.Widget).getScaleFactor(),
+            render_area.as(gtk.Widget).getScaleFactor(),
         );
 
         return .{
@@ -1502,10 +1593,10 @@ pub const Surface = extern struct {
 
     pub fn getContentScale(self: *Self) apprt.ContentScale {
         const priv = self.private();
-        const gl_area = priv.gl_area;
+        const render_area = priv.render_area;
 
         const gtk_scale: f32 = scale: {
-            const widget = gl_area.as(gtk.Widget);
+            const widget = render_area.as(gtk.Widget);
             // Future: detect GTK version 4.12+ and use gdk_surface_get_scale so we
             // can support fractional scaling.
             const scale = widget.getScaleFactor();
@@ -1712,7 +1803,7 @@ pub const Surface = extern struct {
     /// our surface.
     pub fn grabFocus(self: *Self) void {
         const priv = self.private();
-        _ = priv.gl_area.as(gtk.Widget).grabFocus();
+        _ = priv.render_area.as(gtk.Widget).grabFocus();
     }
 
     pub fn sendDesktopNotification(self: *Self, title: [:0]const u8, body: [:0]const u8) void {
@@ -2775,7 +2866,7 @@ pub const Surface = extern struct {
         const core_surface = priv.core_surface orelse return;
 
         // If we don't have focus, grab it.
-        const gl_area_widget = priv.gl_area.as(gtk.Widget);
+        const gl_area_widget = priv.render_area.as(gtk.Widget);
         const had_focus = gl_area_widget.hasFocus() != 0;
         if (!had_focus) {
             _ = gl_area_widget.grabFocus();
@@ -2907,7 +2998,7 @@ pub const Surface = extern struct {
 
         // If we don't have focus, and we want it, grab it.
         if (priv.config) |config| {
-            const gl_area_widget = priv.gl_area.as(gtk.Widget);
+            const gl_area_widget = priv.render_area.as(gtk.Widget);
             if (gl_area_widget.hasFocus() == 0 and
                 config.get().@"focus-follows-mouse")
             {
@@ -3201,35 +3292,29 @@ pub const Surface = extern struct {
         }
     }
 
-    fn glareaRealize(
-        _: *gtk.GLArea,
+    fn renderRealize(
+        _: *gtk.Picture,
         self: *Self,
     ) callconv(.c) void {
         log.debug("realize", .{});
 
-        // Make the GL area current so we can detect any OpenGL errors. If
-        // we have errors here we can't render and we switch to the error
-        // state.
+        // Vulkan needs no GL context; there is nothing that can fail
+        // here. If the device was unusable the surface init itself
+        // fails (initSurface -> CoreSurface.init -> renderer init).
         const priv = self.private();
-        priv.gl_area.makeCurrent();
-        if (priv.gl_area.getError()) |err| {
-            log.warn("failed to make GL context current: {s}", .{err.f_message orelse "(no message)"});
-            log.warn("this error is almost always due to a library, driver, or GTK issue", .{});
-            log.warn("this is a common cause of this issue: https://ghostty.org/docs/help/gtk-opengl-context", .{});
-            self.setError(true);
-            return;
-        }
 
-        // If we already have an initialized surface then we notify it.
-        // If we don't, we'll initialize it on the first resize so we have
-        // our proper initial dimensions.
-        if (priv.core_surface) |v| realize: {
-            v.renderer.displayRealized() catch |err| {
-                log.warn("core displayRealized failed err={}", .{err});
-                break :realize;
-            };
-
-            self.redraw();
+        // If the display was torn down earlier (unrealize), notify the
+        // renderer that it's back. Kept balanced via display_unrealized
+        // so we never call displayRealized on a live swap chain.
+        if (priv.core_surface) |v| {
+            if (priv.display_unrealized) realize: {
+                v.renderer.displayRealized() catch |err| {
+                    log.warn("core displayRealized failed err={}", .{err});
+                    break :realize;
+                };
+                priv.display_unrealized = false;
+                self.redraw();
+            }
         }
 
         // Setup our input method. We do this here because this will
@@ -3238,8 +3323,8 @@ pub const Surface = extern struct {
         priv.im_context.as(gtk.IMContext).setClientWidget(self.as(gtk.Widget));
     }
 
-    fn glareaUnrealize(
-        gl_area: *gtk.GLArea,
+    fn renderUnrealize(
+        _: *gtk.Picture,
         self: *Self,
     ) callconv(.c) void {
         log.debug("unrealize", .{});
@@ -3247,83 +3332,67 @@ pub const Surface = extern struct {
         // Notify our core surface
         const priv = self.private();
         if (priv.core_surface) |surface| {
-            // There is no guarantee that our GLArea context is current
-            // when unrealize is emitted, so we need to make it current.
-            gl_area.makeCurrent();
-            if (gl_area.getError()) |err| {
-                // I don't know a scenario this can happen, but it means
-                // we probably leaked memory because displayUnrealized
-                // below frees resources that aren't specifically OpenGL
-                // related. I didn't make the OpenGL renderer handle this
-                // scenario because I don't know if its even possible
-                // under valid circumstances, so let's log.
-                log.warn(
-                    "gl_area_make_current failed in unrealize msg={s}",
-                    .{err.f_message orelse "(no message)"},
-                );
-                log.warn("OpenGL resources and memory likely leaked", .{});
-                return;
-            }
-
             surface.renderer.displayUnrealized();
+            priv.display_unrealized = true;
         }
 
         // Unset our input method
         priv.im_context.as(gtk.IMContext).setClientWidget(null);
     }
 
-    fn glareaRender(
-        _: *gtk.GLArea,
-        _: *gdk.GLContext,
+    /// size_allocate vfunc: the replacement for the GLArea resize
+    /// signal. The render_area fills this widget, so our allocation is
+    /// its allocation; sizes are converted to pixels with the widget
+    /// scale factor (the GLArea signal reported framebuffer pixels).
+    fn sizeAllocate(
         self: *Self,
-    ) callconv(.c) c_int {
-        // If we don't have a surface then we failed to initialize for
-        // some reason and there's nothing to draw to the GLArea.
-        const priv = self.private();
-        const surface = priv.core_surface orelse return 1;
-
-        surface.renderer.drawFrame(true) catch |err| {
-            log.warn("failed to draw frame err={}", .{err});
-            return 0;
-        };
-
-        return 1;
-    }
-
-    fn glareaResize(
-        gl_area: *gtk.GLArea,
         width: c_int,
         height: c_int,
-        self: *Self,
+        baseline: c_int,
     ) callconv(.c) void {
-        // Some debug output to help understand what GTK is telling us.
-        {
-            const widget = gl_area.as(gtk.Widget);
-            const scale_factor = widget.getScaleFactor();
-            const window_scale_factor = scale: {
-                const root = widget.getRoot() orelse break :scale 0;
-                const gtk_native = root.as(gtk.Native);
-                const gdk_surface = gtk_native.getSurface() orelse break :scale 0;
-                break :scale gdk_surface.getScaleFactor();
-            };
+        // Chain up first so children (including render_area) get
+        // allocated.
+        gtk.Widget.virtual_methods.size_allocate.call(
+            Class.parent,
+            self.as(Parent),
+            width,
+            height,
+            baseline,
+        );
 
-            log.debug("gl resize width={} height={} scale={} window_scale={}", .{
-                width,
-                height,
-                scale_factor,
-                window_scale_factor,
-            });
-        }
+        const widget = self.as(gtk.Widget);
+        const scale_factor = widget.getScaleFactor();
+        const scale: c_int = if (scale_factor > 0) scale_factor else 1;
+        const width_px: c_int = width * scale;
+        const height_px: c_int = height * scale;
+
+        log.debug("resize width={} height={} scale={}", .{
+            width,
+            height,
+            scale_factor,
+        });
+
+        if (width_px <= 0 or height_px <= 0) return;
 
         // Store our cached size
         const priv = self.private();
+        if (priv.size.width == @as(u32, @intCast(width_px)) and
+            priv.size.height == @as(u32, @intCast(height_px)) and
+            priv.core_surface != null) return;
         priv.size = .{
-            .width = @intCast(width),
-            .height = @intCast(height),
+            .width = @intCast(width_px),
+            .height = @intCast(height_px),
         };
 
-        // If our surface is realize, we send callbacks.
+        // If our surface is initialized, we send callbacks.
         if (priv.core_surface) |surface| {
+            // Update the renderer's surface size (the Vulkan backend
+            // has no GL viewport to query; the apprt owns the size).
+            surface.renderer.api.setSurfaceSize(
+                @intCast(width_px),
+                @intCast(height_px),
+            );
+
             // We also update the content scale because there is no signal for
             // content scale change and it seems to trigger a resize event.
             surface.contentScaleCallback(self.getContentScale()) catch |err| {
@@ -3354,17 +3423,6 @@ pub const Surface = extern struct {
     fn initSurface(self: *Self) InitError!void {
         const priv: *Private = self.private();
         assert(priv.core_surface == null);
-        const gl_area = priv.gl_area;
-
-        // We need to make the context current so we can call GL functions.
-        // This is required for all surface operations.
-        gl_area.makeCurrent();
-        if (gl_area.getError()) |err| {
-            log.warn("failed to make GL context current: {s}", .{err.f_message orelse "(no message)"});
-            log.warn("this error is usually due to a driver or gtk bug", .{});
-            log.warn("this is a common cause of this issue: https://gitlab.gnome.org/GNOME/gtk/-/issues/4950", .{});
-            return error.GLAreaError;
-        }
 
         const app = Application.default();
         const alloc = app.allocator();
@@ -3524,7 +3582,7 @@ pub const Surface = extern struct {
         _ = surface.performBindingAction(.end_search) catch |err| {
             log.warn("unable to perform end_search action err={}", .{err});
         };
-        _ = self.private().gl_area.as(gtk.Widget).grabFocus();
+        _ = self.private().render_area.as(gtk.Widget).grabFocus();
     }
 
     fn searchChanged(_: *SearchOverlay, needle: ?[*:0]const u8, self: *Self) callconv(.c) void {
@@ -3575,7 +3633,7 @@ pub const Surface = extern struct {
             );
 
             // Bindings
-            class.bindTemplateChildPrivate("gl_area", .{});
+            class.bindTemplateChildPrivate("render_area", .{});
             class.bindTemplateChildPrivate("url_left", .{});
             class.bindTemplateChildPrivate("url_right", .{});
             class.bindTemplateChildPrivate("child_exited_overlay", .{});
@@ -3603,10 +3661,8 @@ pub const Surface = extern struct {
             class.bindTemplateCallback("scroll_vertical_end", &ecMouseScrollVerticalPrecisionEnd);
             class.bindTemplateCallback("scroll_horizontal", &ecMouseScrollHorizontal);
             class.bindTemplateCallback("drop", &dtDrop);
-            class.bindTemplateCallback("gl_realize", &glareaRealize);
-            class.bindTemplateCallback("gl_unrealize", &glareaUnrealize);
-            class.bindTemplateCallback("gl_render", &glareaRender);
-            class.bindTemplateCallback("gl_resize", &glareaResize);
+            class.bindTemplateCallback("render_realize", &renderRealize);
+            class.bindTemplateCallback("render_unrealize", &renderUnrealize);
             class.bindTemplateCallback("im_preedit_start", &imPreeditStart);
             class.bindTemplateCallback("im_preedit_changed", &imPreeditChanged);
             class.bindTemplateCallback("im_preedit_end", &imPreeditEnd);
@@ -3671,6 +3727,7 @@ pub const Surface = extern struct {
             // Virtual methods
             gobject.Object.virtual_methods.dispose.implement(class, &dispose);
             gobject.Object.virtual_methods.finalize.implement(class, &finalize);
+            gtk.Widget.virtual_methods.size_allocate.implement(class, &sizeAllocate);
         }
 
         pub const as = C.Class.as;
@@ -3743,7 +3800,7 @@ const Clipboard = struct {
         // If no confirmation is necessary, set the clipboard.
         if (!confirm) {
             const clipboard = get(
-                priv.gl_area.as(gtk.Widget),
+                priv.render_area.as(gtk.Widget),
                 clipboard_type,
             ) orelse return;
 
@@ -3826,7 +3883,7 @@ const Clipboard = struct {
     ) Allocator.Error!bool {
         // Get our requested clipboard
         const clipboard = get(
-            self.private().gl_area.as(gtk.Widget),
+            self.private().render_area.as(gtk.Widget),
             clipboard_type,
         ) orelse return false;
 

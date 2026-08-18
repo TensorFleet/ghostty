@@ -2851,7 +2851,13 @@ fn setGtkEnv(config: *const CoreConfig) error{NoSpaceLeft}!void {
         if (gtk_version.runtimeAtLeast(4, 16, 0)) {
             // From gtk 4.16, GDK_DEBUG is split into GDK_DEBUG and GDK_DISABLE.
             // For the remainder of "why" see the 4.14 comment below.
-            gdk_disable.@"gles-api" = true;
+            //
+            // Vulkan renderer: ghostty itself needs no GL at all, but
+            // GTK's GSK still needs a renderer to composite our dmabuf
+            // textures. On GLES-only hardware (Pi/V3D) disabling
+            // gles-api would force GSK to cairo software rendering, so
+            // leave GLES available in that build.
+            gdk_disable.@"gles-api" = build_config.renderer != .vulkan;
             gdk_disable.vulkan = true;
             break :environment;
         }
@@ -2862,7 +2868,7 @@ fn setGtkEnv(config: *const CoreConfig) error{NoSpaceLeft}!void {
             // to reassess...
             //
             // Upstream issue: https://gitlab.gnome.org/GNOME/gtk/-/issues/6589
-            gdk_debug.@"gl-disable-gles" = true;
+            gdk_debug.@"gl-disable-gles" = build_config.renderer != .vulkan;
             gdk_debug.@"vulkan-disable" = true;
 
             if (gtk_version.runtimeUntil(4, 17, 5)) {

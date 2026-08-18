@@ -42,7 +42,12 @@ fn spirv(comptime path: []const u8) []const u8 {
         if (magic != 0x0723_0203)
             @compileError("invalid SPIR-V (magic): " ++ path);
     }
-    return data;
+    // Re-store 4-byte aligned: VkShaderModuleCreateInfo.pCode wants
+    // u32 words and @embedFile only guarantees byte alignment.
+    const S = struct {
+        const aligned: [data.len]u8 align(4) = data.*;
+    };
+    return &S.aligned;
 }
 
 const pipeline_descs: []const struct { [:0]const u8, PipelineDescription } =
