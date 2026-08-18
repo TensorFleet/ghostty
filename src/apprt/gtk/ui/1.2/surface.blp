@@ -156,6 +156,20 @@ Overlay terminal_page {
   $GhosttyResizeOverlay resize_overlay {}
 
   [overlay]
+  // Size probe for the Vulkan renderer: an AdwBin subclass allocates
+  // through GtkBinLayout, so the GhosttySurface size_allocate vfunc is
+  // never called; GtkDrawingArea is the one plain widget with a real
+  // resize signal. It draws nothing and takes no input.
+  DrawingArea {
+    resize => $size_probe_resize();
+    hexpand: true;
+    vexpand: true;
+    can-focus: false;
+    can-target: false;
+    focusable: false;
+  }
+
+  [overlay]
   Label url_left {
     styles [
       "background",

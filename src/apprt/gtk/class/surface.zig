@@ -3340,26 +3340,18 @@ pub const Surface = extern struct {
         priv.im_context.as(gtk.IMContext).setClientWidget(null);
     }
 
-    /// size_allocate vfunc: the replacement for the GLArea resize
-    /// signal. The render_area fills this widget, so our allocation is
-    /// its allocation; sizes are converted to pixels with the widget
-    /// scale factor (the GLArea signal reported framebuffer pixels).
-    fn sizeAllocate(
-        self: *Self,
+    /// Resize handler: the replacement for the GLArea resize signal,
+    /// fed by an invisible GtkDrawingArea overlay child that fills the
+    /// terminal area (a size_allocate vfunc override would be bypassed
+    /// by AdwBin's GtkBinLayout). Sizes are converted to pixels with
+    /// the widget scale factor (the GLArea signal reported framebuffer
+    /// pixels).
+    fn sizeProbeResize(
+        _: *gtk.DrawingArea,
         width: c_int,
         height: c_int,
-        baseline: c_int,
+        self: *Self,
     ) callconv(.c) void {
-        // Chain up first so children (including render_area) get
-        // allocated.
-        gtk.Widget.virtual_methods.size_allocate.call(
-            Class.parent,
-            self.as(Parent),
-            width,
-            height,
-            baseline,
-        );
-
         const widget = self.as(gtk.Widget);
         const scale_factor = widget.getScaleFactor();
         const scale: c_int = if (scale_factor > 0) scale_factor else 1;
@@ -3663,6 +3655,7 @@ pub const Surface = extern struct {
             class.bindTemplateCallback("drop", &dtDrop);
             class.bindTemplateCallback("render_realize", &renderRealize);
             class.bindTemplateCallback("render_unrealize", &renderUnrealize);
+            class.bindTemplateCallback("size_probe_resize", &sizeProbeResize);
             class.bindTemplateCallback("im_preedit_start", &imPreeditStart);
             class.bindTemplateCallback("im_preedit_changed", &imPreeditChanged);
             class.bindTemplateCallback("im_preedit_end", &imPreeditEnd);
@@ -3727,7 +3720,6 @@ pub const Surface = extern struct {
             // Virtual methods
             gobject.Object.virtual_methods.dispose.implement(class, &dispose);
             gobject.Object.virtual_methods.finalize.implement(class, &finalize);
-            gtk.Widget.virtual_methods.size_allocate.implement(class, &sizeAllocate);
         }
 
         pub const as = C.Class.as;
