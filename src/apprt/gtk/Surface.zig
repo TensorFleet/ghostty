@@ -102,3 +102,9 @@ pub fn defaultTermioEnv(self: *Self) !std.process.EnvMap {
 pub fn redrawInspector(self: *Self) void {
     self.surface.redrawInspector();
 }
+
+/// Present a dmabuf-exported frame (Vulkan renderer). Must be called
+/// on the main thread. See Surface.presentDmabuf in class/surface.zig.
+pub fn presentDmabuf(self: *Self, frame: Surface.DmabufPresent) !void {
+    return self.surface.presentDmabuf(frame);
+}
