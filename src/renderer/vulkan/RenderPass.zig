@@ -67,6 +67,14 @@ broken: bool = false,
 
 step_number: usize = 0,
 
+/// The most recent globals UBO seen in a step. GL and Metal keep the
+/// globals binding as persistent state across draws, so steps that
+/// don't need to *change* it omit `uniforms` (image.zig does this).
+/// We allocate a fresh descriptor set per step, so binding 0 must be
+/// re-written from this carried value or the shader (image.v.glsl
+/// reads projection_matrix/cell_size) samples an unwritten descriptor.
+last_uniforms: ?bufferpkg.Raw = null,
+
 /// Cached attachment info resolved at begin.
 att_format: vk.AttachmentFormat = .bgra_unorm,
 att_width: u32 = 0,
@@ -207,7 +215,11 @@ fn stepFallible(self: *Self, s: Step) vk.Error!void {
     var image_infos: [2]c.VkDescriptorImageInfo = undefined;
     var n_writes: u32 = 0;
 
-    if (s.uniforms) |ubo| {
+    // A step without explicit uniforms inherits the previously bound
+    // globals (GL/Metal semantics; see last_uniforms doc comment).
+    if (s.uniforms) |u| self.last_uniforms = u;
+
+    if (self.last_uniforms) |ubo| {
         buffer_infos[0] = .{
             .buffer = ubo.buf,
             .offset = 0,
