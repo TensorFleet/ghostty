@@ -88,11 +88,28 @@ pub const Raw = struct {
         };
     }
 
+    /// Deinit does NOT destroy the buffer immediately: the handle may
+    /// have been recorded into the frame command buffer that hasn't
+    /// been submitted yet (image.zig deinitializes its transient
+    /// per-placement vertex buffers right after pass.step records
+    /// them; submission happens later in Frame.complete). Instead the
+    /// buffer is queued on the device and destroyed after the frame
+    /// fence signals (Frame.submitAndWait), or at device teardown.
     pub fn deinit(self: Raw) void {
         if (self.buf == null) return;
         const d = vk.dev();
-        d.vk.vkDestroyBuffer(d.device, self.buf, null);
-        d.vk.vkFreeMemory(d.device, self.memory, null);
+        d.mutex.lock();
+        defer d.mutex.unlock();
+        d.pending_buffers.append(d.alloc, .{
+            .buf = self.buf,
+            .memory = self.memory,
+        }) catch {
+            // Allocation failure tracking the buffer. Destroying it
+            // now would be unsafe (it may be recorded in the pending
+            // frame command buffer, which a queue drain can't cover),
+            // so leak it — strictly better than a GPU use-after-free.
+            log.warn("leaking VkBuffer: failed to queue deferred destroy", .{});
+        };
     }
 };
 

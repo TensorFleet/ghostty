@@ -312,6 +312,14 @@ pub const Device = struct {
     /// the frame's fence wait (framebuffers are transient per pass).
     pending_framebuffers: std.ArrayListUnmanaged(c.VkFramebuffer) = .{},
 
+    /// Buffers whose deinit was requested while their last use may
+    /// still sit in a recorded-but-unsubmitted (or in-flight) command
+    /// buffer — e.g. the transient per-placement vertex buffers that
+    /// image.zig deinitializes right after pass.step records them.
+    /// Actually destroyed after the frame's fence wait, mirroring
+    /// pending_framebuffers.
+    pending_buffers: std.ArrayListUnmanaged(PendingBuffer) = .{},
+
     /// Shared descriptor set layouts and the single pipeline layout
     /// every pipeline uses:
     ///   set 0: binding 0 = UBO, binding 1 = readonly SSBO
@@ -328,6 +336,11 @@ pub const Device = struct {
 
     /// Guards queue submissions and the caches.
     mutex: std.Thread.Mutex = .{},
+
+    pub const PendingBuffer = struct {
+        buf: c.VkBuffer,
+        memory: c.VkDeviceMemory,
+    };
 
     pub const PipelineKey = struct {
         vert: usize, // pointer identity of the embedded SPIR-V
@@ -683,6 +696,12 @@ pub const Device = struct {
             vk.vkDestroyFramebuffer(self.device, fb, null);
         }
         self.pending_framebuffers.deinit(self.alloc);
+
+        for (self.pending_buffers.items) |b| {
+            vk.vkDestroyBuffer(self.device, b.buf, null);
+            vk.vkFreeMemory(self.device, b.memory, null);
+        }
+        self.pending_buffers.deinit(self.alloc);
 
         vk.vkDestroyPipelineLayout(self.device, self.pipeline_layout, null);
         vk.vkDestroyDescriptorSetLayout(self.device, self.set_layout_textures, null);

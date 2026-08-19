@@ -117,9 +117,16 @@ fn submitAndWait(self: *const Self) vk.Error!void {
     ));
     try vk.check(d.vk.vkResetFences(d.device, 1, &d.frame_fence));
 
-    // GPU work is done; transient framebuffers can go.
+    // GPU work is done; transient framebuffers and deferred-destroy
+    // buffers (see buffer.zig Raw.deinit) can go.
     for (d.pending_framebuffers.items) |fb| {
         d.vk.vkDestroyFramebuffer(d.device, fb, null);
     }
     d.pending_framebuffers.clearRetainingCapacity();
+
+    for (d.pending_buffers.items) |b| {
+        d.vk.vkDestroyBuffer(d.device, b.buf, null);
+        d.vk.vkFreeMemory(d.device, b.memory, null);
+    }
+    d.pending_buffers.clearRetainingCapacity();
 }
