@@ -213,6 +213,20 @@ correct channel order (BGRA atlas), linear-blending sRGB targets,
 window transparency (premultiplied dmabuf), live resize with target
 recreation, multi-frame target rotation, clean idle.
 
+Also verified (CM5/v3dv, screenshot-confirmed): **kitty graphics
+images** — PNG transmitted via chunked APC (`a=T,f=100`), rendered at
+the correct cell position/size/orientation, and surviving live window
+resizes (dmabuf target recreation) with the image on screen. Getting
+there took three fixes the first hardware run flushed out: transient
+image vertex buffers were destroyed before frame submission (now
+deferred to the frame fence, mirroring `pending_framebuffers`), image
+steps bound a descriptor set whose globals UBO binding was never
+written (the pass now carries the last-seen uniforms forward, matching
+GL/Metal's persistent-binding semantics), and the image quad was
+emitted at NDC z = -1 — inside GL's clip volume, outside Vulkan's
+[0,1] — so every image was silently clipped (image.v.glsl now uses
+z = 0 like cell_text).
+
 Missing / untested:
 
 - **Custom (shadertoy) shaders**: not implemented (would add a
@@ -220,9 +234,9 @@ Missing / untested:
   SPIR-V internally, so this is *easier* than GL/Metal — just undone).
 - **Terminal inspector**: imgui's GL backend; equally unavailable
   under the GLES port on this hardware.
-- **Kitty graphics images**: the code path is implemented
-  (`imageTextureOptions`, texture upload, image pipeline) but not
-  exercised on device.
+- Kitty **animation/z-layer stress** and unicode-placeholder (virtual)
+  placements: the standard placement path is verified above; these
+  variants still haven't been exercised on device.
 - Multi-window/split soak testing, X11 sessions, fractional-scaling
   edge cases, displays wider than 4096 px (hard v3dv export limit).
 
